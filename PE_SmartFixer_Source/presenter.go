@@ -105,6 +105,7 @@ func ExecuteSurgery(docAction string) {
 	if strings.Contains(docAction, ";") {
 		actions := strings.Split(docAction, ";")
 		var failed []string
+		var rejected []string
 		successCount := 0
 		for _, action := range actions {
 			action = strings.TrimSpace(action)
@@ -113,6 +114,10 @@ func ExecuteSurgery(docAction string) {
 			}
 			if err := executeSingleSurgery(action); err != nil {
 				failed = append(failed, fmt.Sprintf("%s: %v", action, err))
+				// 解析阶段的错误说明模型给了非法动作，单独归类（v1.2 P0-2）
+				if _, perr := parseDocAction(action); perr != nil {
+					rejected = append(rejected, action)
+				}
 			} else {
 				successCount++
 			}
@@ -125,6 +130,13 @@ func ExecuteSurgery(docAction string) {
 				recordFixRound(docAction) // 有实际写入即记录本轮
 			}
 			msg := fmt.Sprintf("成功 %d 个，失败 %d 个:\n%s", successCount, len(failed), strings.Join(failed, "\n"))
+			if len(rejected) > 0 {
+				msg += fmt.Sprintf("\n\n⚠️ 其中 %d 个动作格式不合法，已拒绝执行：\n%s\n\n"+
+					"AI 没有给出可执行的服务名或文件名，通常是因为截图信息不足。"+
+					"建议换一张更清晰的蓝屏截图重试，或补充故障描述。\n"+
+					"（程序不会自行猜测服务名，这是有意为之。）",
+					len(rejected), strings.Join(rejected, "\n"))
+			}
 			messageBox("部分操作失败", msg, 0x10)
 		}
 		return
@@ -132,7 +144,14 @@ func ExecuteSurgery(docAction string) {
 
 	// 单个指令走原逻辑
 	if err := executeSingleSurgery(docAction); err != nil {
-		messageBox("操作失败", err.Error(), 0x10)
+		msg := err.Error()
+		if _, perr := parseDocAction(docAction); perr != nil {
+			msg += fmt.Sprintf("\n\n⚠️ AI 返回的动作格式不合法，已拒绝执行：%s\n"+
+				"这通常是因为截图信息不足，AI 没有给出可执行的服务名或文件名。\n"+
+				"建议换一张更清晰的蓝屏截图重试，或补充故障描述。\n"+
+				"（程序不会自行猜测服务名，这是有意为之。）", docAction)
+		}
+		messageBox("操作失败", msg, 0x10)
 	} else {
 		recordFixRound(docAction) // 本轮修复已落地，写入硬盘黑匣子
 		messageBox("操作成功", "修复完成", 0x40)
@@ -167,7 +186,20 @@ func validFileName(s string) bool {
 }
 
 // parseDocAction 解析工单指令，返回前缀及校验错误（不执行实际手术）
+//
+// 入参允许带空白（v1.2 P0-2）：先 TrimSpace 再按 | 切分，避免模型返回
+// "REG | iaStorV" 这类带空格写法被误判为格式错误。
+// 前缀也会先去掉首尾空白再转大写，所以 "reg|svc" / "Reg | svc" 都能识别。
+//
+// 但这里**只做去空格归一**，绝不替模型猜内容：
+// 实测模型在信息不足时会返回 "无特定单一服务"（中文句子）、
+// "CRITICAL_PROCESS_DIED"（把蓝屏码当服务名）、"REG"（缺服务名），
+// 这些必须原样报错，不能脑补一个服务名去执行。
 func parseDocAction(docAction string) (string, error) {
+	docAction = strings.TrimSpace(docAction)
+	if docAction == "" {
+		return "", fmt.Errorf("工单动作为空")
+	}
 	parts := strings.SplitN(docAction, "|", 3)
 	if len(parts) < 2 {
 		return "", fmt.Errorf("格式错误，缺少 '|' 分隔符: %s", docAction)
@@ -180,7 +212,7 @@ func parseDocAction(docAction string) (string, error) {
 		}
 		service := strings.TrimSpace(parts[1])
 		if !validServiceName(service) {
-			return prefix, fmt.Errorf("REG 服务名含非法字符: %q\n服务名只允许字母、数字、下划线、点、连字符", service)
+			return prefix, fmt.Errorf("REG 服务名含非法字符或为空: %q\n服务名只允许字母、数字、下划线、点、连字符", service)
 		}
 		return prefix, nil
 	case "FILE":

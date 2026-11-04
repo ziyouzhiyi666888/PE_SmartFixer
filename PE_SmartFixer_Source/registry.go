@@ -21,6 +21,32 @@ type FixMemory struct {
 	LastRepairTime string `json:"last_repair_time"`
 	DiagnoseCount  int    `json:"diagnose_count"`
 	LastAction     string `json:"last_action"`
+
+	// ===== v1.2 第 4 步：图片复用 =====
+	// LastImage 只存文件名（如 "a3f2b1c9e8d7f6a5.png"），绝不存绝对路径。
+	// 原因：X: 是 PE 内存盘，重启即清空；目标系统盘下次可能从 C: 变成 D:。
+	// 读取时用"当前"targetDrive 重新拼接，盘符怎么变都不会错。
+	LastImage string `json:"last_image,omitempty"`
+	// LastImageTime 记录图片持久化时间，用于在合并弹窗里告诉用户"上次是哪一轮的图"
+	LastImageTime string `json:"last_image_time,omitempty"`
+
+	// ===== v1.2 第 4 步：病史扩展（三阶段状态机配套） =====
+	// FuseEverTriggered 记录"熔断是否曾经触发过"。
+	// 与 DiagnoseCount 的区别：计数会被新一轮修复重置/累加，而这条是永久事实——
+	// 一旦触发过就再也不会变回 false，这样重启进 PE 后仍知道"这台机器上过熔断"，
+	// 可以在合并弹窗里给出更强的警告，而不是让用户以为机器从没出过事。
+	FuseEverTriggered bool `json:"fuse_ever_triggered,omitempty"`
+
+	// ===== v1.4：两级递进锁 =====
+	// AgentCount 是"深度修复被拉起过几次"，不是"失败几次"。
+	// 为什么是启动就算：深度修复是异步跑的，程序判断不了它跑完没跑完；
+	// 而"点了深度修复又回到这里"本身就说明没修好。
+	AgentCount int `json:"agent_count,omitempty"`
+	// AgentLastTime 最近一次拉起深度修复的时间
+	AgentLastTime string `json:"agent_last_time,omitempty"`
+	// LastActor 上一次动手的是谁："human"（常规诊断）/ "agent"（深度修复）。
+	// 用三态字符串而不是 bool：空串 = 老版本文件，不知道是谁，bool 装不下第三种情况。
+	LastActor string `json:"last_actor,omitempty"`
 }
 
 // fixMemoryPath 黑匣子绝对路径：目标盘 Windows\pe_fix_memory.json
@@ -82,7 +108,35 @@ func mergeFixMemory(mem FixMemory, action string, now time.Time) FixMemory {
 		}
 	}
 	mem.LastRepairTime = now.Format("2006-01-02 15:04:05")
+	mem.LastActor = ActorHuman
 	return mem
+}
+
+// mergeAgentRound 记录"深度修复被拉起了一次"（纯函数，便于测试）。
+//
+// 只动两个字段，不碰 DiagnoseCount：那是常规诊断的计数，两者必须分开攒。
+// 也只有这个函数会写 LastActor=agent——没有它，常规诊断永远被计成常规诊断。
+func mergeAgentRound(mem FixMemory, now time.Time) FixMemory {
+	mem.AgentCount++
+	mem.AgentLastTime = now.Format("2006-01-02 15:04:05")
+	mem.LastActor = ActorAgent
+	return mem
+}
+
+// recordAgentLaunch 把"深度修复启动了一次"写进病历本。
+//
+// 调用位置在 startReasonixACP（发起处）而不是 startACPSession（底层起进程），
+// 因为底层进程可能因为握手失败根本没起来，而用户的"这次尝试"已经发生了。
+func recordAgentLaunch() {
+	if targetDrive == "" {
+		return
+	}
+	path := fixMemoryPath()
+	mem := FixMemory{}
+	if loaded, err := loadFixMemory(path); err == nil {
+		mem = loaded
+	}
+	_ = writeFixMemory(path, mergeAgentRound(mem, time.Now()))
 }
 
 // recordFixRound 记录一轮修复：计数+1，动作并入病历本，原子写入目标盘
@@ -97,6 +151,82 @@ func recordFixRound(action string) {
 		mem = loaded
 	}
 	_ = writeFixMemory(path, mergeFixMemory(mem, action, time.Now()))
+}
+
+// ---------- v1.2 第 4 步：病史扩展（图片与熔断标记的读写） ----------
+
+// mergeImageIntoMemory 把"这轮刚存下的图片文件名"并入病史（纯函数，便于测试）。
+//
+// 设计要点：
+//   - 只收文件名，收到不合法的（含路径分隔符、非 16 位十六进制）直接忽略并保留旧值，
+//     绝不因为一张脏数据把整个病史写坏
+//   - 空文件名视为"这轮没图"，不覆盖上一轮的记录——上一轮那张图仍然有效
+func mergeImageIntoMemory(mem FixMemory, fileName string, now time.Time) FixMemory {
+	if fileName == "" || !isHexFileName(fileName) {
+		return mem
+	}
+	mem.LastImage = fileName
+	mem.LastImageTime = now.Format("2006-01-02 15:04:05")
+	return mem
+}
+
+// rememberImage 把图片持久化到业务目录，并把文件名记进黑匣子。
+//
+// 返回真正存下来的文件名（失败时为空串）。这个失败不该中断诊断流程：
+// 图存不下来最坏的结果是"下次进 PE 找不回这张图"，而诊断本身还能照跑。
+func rememberImage(srcPath string) string {
+	if targetDrive == "" || srcPath == "" {
+		return ""
+	}
+	name, err := saveImageToCase(srcPath, targetDrive)
+	if err != nil {
+		return ""
+	}
+	path := fixMemoryPath()
+	mem := FixMemory{}
+	if loaded, err := loadFixMemory(path); err == nil {
+		mem = loaded
+	}
+	_ = writeFixMemory(path, mergeImageIntoMemory(mem, name, time.Now()))
+	return name
+}
+
+// lastImagePath 用"当前"系统盘把黑匣子里记的文件名还原成可读路径。
+// 返回空串表示"没有可用的历史图片"——盘符未识别、文件名不合法、或文件确实不在。
+func lastImagePath() string {
+	if targetDrive == "" {
+		return ""
+	}
+	mem, err := loadFixMemory(fixMemoryPath())
+	if err != nil {
+		return ""
+	}
+	p := resolveCaseImage(mem.LastImage, targetDrive)
+	if p == "" {
+		return ""
+	}
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
+}
+
+// markFuseTriggered 把"熔断曾触发"这一永久事实写进病史。
+// 用独立的读-改-写而不是塞进 mergeFixMemory，是因为熔断触发时并没有新工单要记。
+func markFuseTriggered() {
+	if targetDrive == "" {
+		return
+	}
+	path := fixMemoryPath()
+	mem := FixMemory{}
+	if loaded, err := loadFixMemory(path); err == nil {
+		mem = loaded
+	}
+	if mem.FuseEverTriggered {
+		return // 已经是 true，不必重写磁盘
+	}
+	mem.FuseEverTriggered = true
+	_ = writeFixMemory(path, mem)
 }
 
 // rewriteRegForOffline 把备份 .reg 的在线路径改写为离线挂载路径（纯函数，便于测试）

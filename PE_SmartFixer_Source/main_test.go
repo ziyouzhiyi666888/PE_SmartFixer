@@ -159,7 +159,39 @@ func TestParseDocAction(t *testing.T) {
 		{
 			name:      "空指令",
 			docAction: "",
+			wantErr:   "工单动作为空",
+		},
+		{
+			name:      "纯空白指令",
+			docAction: "   \t ",
+			wantErr:   "工单动作为空",
+		},
+		{
+			name:       "REG 带空格书写",
+			docAction:  "REG | iaStorV ",
+			wantPrefix: "REG",
+			wantErr:    "",
+		},
+		{
+			name:       "FILE 带空格书写",
+			docAction:  "FILE | netkvm.inf | INF",
+			wantPrefix: "FILE",
+			wantErr:    "",
+		},
+		{
+			name:      "模型编造中文句子",
+			docAction: "无特定单一服务",
 			wantErr:   "缺少 '|' 分隔符",
+		},
+		{
+			name:      "REG 缺服务名",
+			docAction: "REG|",
+			wantErr:   "含非法字符或为空",
+		},
+		{
+			name:      "REG 服务名带空格",
+			docAction: "REG|ia StorV",
+			wantErr:   "含非法字符或为空",
 		},
 	}
 	for _, tt := range tests {
@@ -181,6 +213,85 @@ func TestParseDocAction(t *testing.T) {
 				if prefix != tt.wantPrefix {
 					t.Errorf("parseDocAction() prefix = %q, want %q", prefix, tt.wantPrefix)
 				}
+			}
+		})
+	}
+}
+
+func TestNormalizeChatURL(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "标准完整地址不变",
+			in:   "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+			want: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+		},
+		{
+			name: "只到 v1 自动补全",
+			in:   "https://dashscope.aliyuncs.com/compatible-mode/v1",
+			want: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+		},
+		{
+			name: "尾部斜杠先去掉再补",
+			in:   "https://dashscope.aliyuncs.com/compatible-mode/v1/",
+			want: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+		},
+		{
+			name: "多个尾部斜杠",
+			in:   "https://host/v1///",
+			want: "https://host/v1/chat/completions",
+		},
+		{
+			name: "控制台 api/v1 也补全（地址本身仍是错的，交给服务端报错）",
+			in:   "https://host/api/v1",
+			want: "https://host/api/v1/chat/completions",
+		},
+		{
+			name: "首尾空白被去掉",
+			in:   "  https://host/v1  ",
+			want: "https://host/v1/chat/completions",
+		},
+		{
+			name: "空串原样返回",
+			in:   "",
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NormalizeChatURL(tt.in); got != tt.want {
+				t.Errorf("NormalizeChatURL(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDescribeHTTPError(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantHas string
+	}{
+		{"404 提示检查 base_url", 404, `{"code":"model_not_found"}`, "base_url"},
+		{"404 空 body", 404, "", "响应体为空"},
+		{"401 提示密钥无效", 401, "", "密钥无效"},
+		{"403 提示额度", 403, "", "额度"},
+		{"429 提示频繁", 429, "", "频繁"},
+		{"500 提示服务端", 500, "", "服务端"},
+		{"未知状态码仍带原始 body", 418, "teapot", "teapot"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := describeHTTPError(tt.status, tt.body)
+			if !strings.Contains(got, tt.wantHas) {
+				t.Errorf("describeHTTPError(%d, %q) = %q, want contain %q", tt.status, tt.body, got, tt.wantHas)
+			}
+			if !strings.Contains(got, "API 返回非 200:") {
+				t.Errorf("describeHTTPError(%d) 丢失了状态码前缀: %q", tt.status, got)
 			}
 		})
 	}
