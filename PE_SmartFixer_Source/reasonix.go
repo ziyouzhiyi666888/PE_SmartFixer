@@ -141,7 +141,29 @@ func loadReasonixConfig() reasonixConfig {
 	// ACP 开关必须在这里落到 rc 上，否则 rc.ACP 永远是零值 false，
 	// 用户即使在 config.json 里写了 "acp": true 也照样走老 TUI 分支。
 	rc.ACP = r.ACP
+
+	// v1.2 发布版：config.json 里写的是相对路径（reasonix/reasonix.exe）。
+	// 相对路径必须按 exe 所在目录解析，不能按当前工作目录——
+	// 从 PE 快捷方式、开始菜单或别的目录启动时工作目录不一定是程序目录，
+	// 那样 os.Stat 会直接报「找不到 Reasonix 程序」。
+	rc.Exe = resolveFromExeDir(rc.Exe)
+	rc.Config = resolveFromExeDir(rc.Config)
 	return rc
+}
+
+// resolveFromExeDir 把相对路径拼到 exe 所在目录；绝对路径原样返回。
+//
+// 拿不到 exe 路径时也原样返回，让 os.Stat 给出原本的错误提示，
+// 不做静默兜底（静默兜底会让"配置写错"变成"随机能跑/不能跑"）。
+func resolveFromExeDir(p string) string {
+	if p == "" || filepath.IsAbs(p) {
+		return p
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return p
+	}
+	return filepath.Join(filepath.Dir(exe), filepath.FromSlash(p))
 }
 
 // rcACPEnabled 报告当前是否走 ACP 通道（stdio JSON-RPC）。
