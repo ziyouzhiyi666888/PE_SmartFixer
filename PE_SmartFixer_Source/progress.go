@@ -52,6 +52,16 @@ type deepRunStats struct {
 	// 用来在收尾窗里提醒用户：AI 报「已阻塞」时，先看磁盘上到底有没有真的改动，
 	// 因为 v2.37.0 实测出现过「文件已写成、AI 却报 blocked」的情况。
 	LastBlockedNote string
+
+	// RegChanges 是这一轮真正改成的注册表项，一条一句人话（v1.11）。
+	// 空表示没改过——收尾窗据此决定要不要出「改了什么、备份在哪」那一段。
+	RegChanges []string
+	// RegBackups 是回滚所需备份文件的路径，与 RegChanges 一一对应。
+	RegBackups []string
+	// RegRejected 记录用户点了「不改」或申请单没过校验的次数（一句话原因）。
+	RegRejected []string
+	// RegFailed 是「要改但没改成功」的原因，空表示没有这回事。
+	RegFailed string
 }
 
 // deepProgressTitle 是三类弹窗的标题。
@@ -158,6 +168,13 @@ func deepProgressDoneText(st deepRunStats) string {
 	sb.WriteString("· 它只能确认「AI 认为自己做完了」，不能确认「系统下次能开机」。\n")
 	sb.WriteString("· 真正的验收是：重启一次，看能不能进桌面。\n\n")
 
+	// v1.11：改过注册表就把「改了哪些键、备份在哪」写在建议之前。
+	// 用户最想知道的就是这个，不该埋在最后。
+	if sec := regResultsSection(st); sec != "" {
+		sb.WriteString(sec)
+		sb.WriteString("\n")
+	}
+
 	sb.WriteString("接下来建议：\n")
 	sb.WriteString("  1. 先重启验证。进得去桌面，说明这一轮是有效的。\n")
 	sb.WriteString("  2. 进不去，再回到本工具重试——程序会把这次记录算进递进锁。\n")
@@ -232,6 +249,11 @@ func deepProgressFailedText(st deepRunStats, timedOut bool) string {
 		sb.WriteString("     所以「已阻塞」不等于「没改动」，也不等于「改坏了」。\n")
 		sb.WriteString("  2. 改不进去常见原因是权限不够（要以管理员身份运行）或命令被规则挡住。\n")
 		sb.WriteString("  3. 想再跑一次，换个说法把现象描述清楚，不要重复同一条命令。\n")
+	}
+
+	if sec := regResultsSection(st); sec != "" {
+		sb.WriteString(sec)
+		sb.WriteString("\n")
 	}
 
 	if st.Err != nil || timedOut {
@@ -369,6 +391,11 @@ func deepProgressCancelledText(st deepRunStats) string {
 		sb.WriteString("中断前已运行 " + elapsed + "。\n")
 	}
 	sb.WriteString(fmt.Sprintf("已执行工具调用 %d 个，其中修改类 %d 个。\n\n", st.ToolCalls, st.WriteCalls))
+
+	if sec := regResultsSection(st); sec != "" {
+		sb.WriteString(sec)
+		sb.WriteString("\n")
+	}
 
 	if st.WriteCalls == 0 {
 		sb.WriteString("好消息：中断前它没有做任何修改，系统状态与开始前一致。\n")

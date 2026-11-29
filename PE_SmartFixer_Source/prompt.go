@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"strings"
+	"time"
 )
 
 // prompt.go（v1.6）：深度修复发给 AI 的第一轮提示词。
@@ -31,6 +32,11 @@ const promptImageMax = 3
 type promptImage struct {
 	Path string // 绝对路径，已确认存在
 	Time string // 拍摄/落盘时间，可为空
+
+	// Attached 表示这张图的画面已经随消息发给模型了（v1.10 读图）。
+	// false 时提示词里只有路径，模型看不到画面——文案必须说清楚，
+	// 否则模型会"假装看过图"给出一堆编出来的错误码。
+	Attached bool
 }
 
 // buildDeepPrompt 拼出发给 AI 的第一轮指令。
@@ -46,6 +52,15 @@ type promptImage struct {
 //
 // 返回的字符串可以直接喂给 ACP 的 session/prompt。
 func buildDeepPrompt(userText string, images []promptImage, mode, targetDrive, osVersion string, mem FixMemory) string {
+	return buildDeepPromptWithCrash(userText, images, mode, targetDrive, osVersion, mem, crashInfo{})
+}
+
+// buildDeepPromptWithCrash 在 buildDeepPrompt 的基础上多带一份崩溃记录。
+//
+// 为什么要单独一个函数：v1.9 之前所有测试都在调 buildDeepPrompt，加一个必填
+// 参数会把几十个用例全改一遍且看不出意图。这里保留老三档的行为不变，
+// 新数据通过新入口传进来，谁需要谁用。
+func buildDeepPromptWithCrash(userText string, images []promptImage, mode, targetDrive, osVersion string, mem FixMemory, crash crashInfo) string {
 	var sb strings.Builder
 
 	// ---- ① 用户原文 ----
@@ -73,13 +88,43 @@ func buildDeepPrompt(userText string, images []promptImage, mode, targetDrive, o
 	sb.WriteString("\n")
 	sb.WriteString(modeSection(mode, targetDrive))
 
-	// ---- ⑤ 之前的尝试（三条各自有条件，全空则整段消失） ----
+	// ---- ⑤ 上次崩溃记录（有记录才有内容；查过没查到也留一句，避免模型以为没查） ----
+	if sec := crashSection(crash, time.Now()); sec != "" {
+		sb.WriteString("\n")
+		sb.WriteString(sec)
+	} else if sec := crashMissingSection(crash); sec != "" {
+		sb.WriteString("\n")
+		sb.WriteString(sec)
+	}
+
+	// ---- ⑤.1 多条转储关联分析（v1.19，发现模式才出现） ----
+	if sec := crashPatternSection(crash.Pattern); sec != "" {
+		sb.WriteString("\n")
+		sb.WriteString(sec)
+	}
+
+	// ---- ⑤.2 事件日志 BugCheck 记录（v1.19，有记录或显式查过才出现） ----
+	if sec := evtxBugCheckSection(crash.Evtx); sec != "" {
+		sb.WriteString("\n")
+		sb.WriteString(sec)
+	} else if crash.EvtxMissing != "" {
+		sb.WriteString("\n")
+		sb.WriteString(crash.EvtxMissing)
+	}
+
+	// ---- ⑥ 之前的尝试（三条各自有条件，全空则整段消失） ----
 	if sec := historySection(mem); sec != "" {
 		sb.WriteString("\n")
 		sb.WriteString(sec)
 	}
 
-	// ---- ⑥ 行为要求（末条三档共用） ----
+	// ---- ⑦ 申请单说明（只有能改东西的档位才教它怎么写；只读档给了也白搭） ----
+	if mode != ModeReadOnly {
+		sb.WriteString("\n")
+		sb.WriteString(regApplyNotice())
+	}
+
+	// ---- ⑧ 行为要求（末条三档共用） ----
 	sb.WriteString("\n")
 	sb.WriteString(behaviorSection(mode, targetDrive))
 
@@ -87,14 +132,26 @@ func buildDeepPrompt(userText string, images []promptImage, mode, targetDrive, o
 }
 
 // imageSection 生成【故障截图】一节。没图返回空串。
+//
+// v1.10 起区分两种投递方式：
+//   - 图片本身已经随消息发给了模型（Attached=true）→ 只报张数与时间，
+//     绝不再念一遍路径。念路径会让模型误以为"文件在那儿、我得自己去读"，
+//     而去读又会被 --workspace-only 挡在 U 盘外面（v1.9 实测的坑）。
+//   - 只给了路径（Attached=false，例如模型不收图）→ 老实说"我看不到图"，
+//     并让模型去盘里翻或者叫用户直接说蓝屏代码。
 func imageSection(images []promptImage) string {
 	if len(images) == 0 {
 		return ""
 	}
 	var sb strings.Builder
 	sb.WriteString("【故障截图】\n")
-	sb.WriteString("用户拍下了故障画面，顺序按时间由近到远：\n")
+	if anyImageAttached(images) {
+		sb.WriteString("用户拍下了故障画面，图已经随这条消息一起发给你了，你直接看就行。\n")
+	} else {
+		sb.WriteString("用户拍下了故障画面，顺序按时间由近到远：\n")
+	}
 	shown := 0
+	anyAttached := false
 	for _, img := range images {
 		if shown >= promptImageMax {
 			break
@@ -103,11 +160,21 @@ func imageSection(images []promptImage) string {
 		if p == "" {
 			continue
 		}
-		sb.WriteString("- " + p)
-		if t := strings.TrimSpace(img.Time); t != "" {
-			sb.WriteString("（" + t + "）")
+		if img.Attached {
+			// 图已经发出去了，这一行只交代"第几张、什么时候拍的"
+			sb.WriteString("- 第 " + itoa(shown+1) + " 张")
+			if t := strings.TrimSpace(img.Time); t != "" {
+				sb.WriteString("（" + t + "）")
+			}
+			sb.WriteString("\n")
+			anyAttached = true
+		} else {
+			sb.WriteString("- " + p)
+			if t := strings.TrimSpace(img.Time); t != "" {
+				sb.WriteString("（" + t + "）")
+			}
+			sb.WriteString("\n")
 		}
-		sb.WriteString("\n")
 		shown++
 	}
 	if shown == 0 {
@@ -117,7 +184,23 @@ func imageSection(images []promptImage) string {
 	if len(images) > shown {
 		sb.WriteString("（共 " + itoa(len(images)) + " 张，以上只列了前 " + itoa(shown) + " 张。）\n")
 	}
+	if anyAttached {
+		sb.WriteString("看图上写的是哪个错误码、哪一行提示，别自己编。图看不清就说看不清。\n")
+	} else {
+		sb.WriteString("注意：这些图的像素没有发给你，你只能看到路径，看不到画面。\n")
+		sb.WriteString("不要假装看过图。要么用只读命令去那个路径确认文件在不在，要么直接问用户图上写的是什么错误码。\n")
+	}
 	return sb.String()
+}
+
+// anyImageAttached 判断这一批图里有没有真的把画面发出去。
+func anyImageAttached(images []promptImage) bool {
+	for _, img := range images {
+		if img.Attached {
+			return true
+		}
+	}
+	return false
 }
 
 // envSection 生成【运行环境】一节。
@@ -169,6 +252,7 @@ func modeSection(mode, targetDrive string) string {
 		sb.WriteString("- 用户点了「拒绝」，说明他不认可这一步。停下来问清楚，不要换个写法再试一次。\n")
 		sb.WriteString("- 一次只提一个修改动作，改完确认结果再提下一个。用户要看清每一步。\n")
 		sb.WriteString("- 内联脚本（powershell -Command、cmd /c、bash -c）、eval、xargs、find -exec 这一类，无论哪一档都会强制询问用户，不会因为是查询就放行。\n")
+		sb.WriteString("- 注册表：你也不能直接执行 reg add。要改服务/驱动的启动方式，按【申请单】那一节写，程序会替你读旧值、存备份、弹窗问用户。\n")
 
 	case ModeFull:
 		sb.WriteString("- 用户已经在弹窗里明确看过风险说明、勾选同意，并在三档里主动选择了这一档。\n")
@@ -176,6 +260,7 @@ func modeSection(mode, targetDrive string) string {
 		sb.WriteString("- 仍然有少数请求会强制询问用户（写程序配置、退出沙箱、联网出网等），遇到时按提示等用户决定。\n")
 		sb.WriteString("- 危险动作（删注册表键、格盘、改启动配置、sc delete、删系统文件）执行前，先用一句话说明你在做什么、为什么、失败了怎么退回去。\n")
 		sb.WriteString("- 注意：程序配置里的 deny 黑名单（deny = [\"Bash(diskpart*)\", ...]）在这一档同样生效，是硬拦，任何模式都不执行。请把它当成不存在，自己判断风险，不要试探边界。\n")
+		sb.WriteString("- 注册表：你也不能直接执行 reg add。要改服务/驱动的启动方式，按【申请单】那一节写。弹窗确认是程序的固定流程，这一档也绕不过——不是不信任你，是因为改错了这台机器就起不来了。\n")
 
 	default:
 		// 未知档位：宁可当只读讲，也不能鼓励它动手
@@ -319,13 +404,18 @@ func humanizeAction(action string) string {
 // 时间统一取文件的修改时间：用户从「选择截图」选进来的图，其修改时间
 // 就是他截图那一刻，比程序的处理时间更接近事实。
 func imagePromptInfo(paths []string) []promptImage {
+	return imagePromptInfoAttached(paths, false)
+}
+
+// imagePromptInfoAttached 与 imagePromptInfo 相同，但由调用方声明画面是否已随消息发出。
+func imagePromptInfoAttached(paths []string, attached bool) []promptImage {
 	out := make([]promptImage, 0, len(paths))
 	for _, p := range paths {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
-		out = append(out, promptImage{Path: p, Time: fileTimeText(p)})
+		out = append(out, promptImage{Path: p, Time: fileTimeText(p), Attached: attached})
 	}
 	return out
 }

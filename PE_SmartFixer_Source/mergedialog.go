@@ -31,7 +31,7 @@ import (
 // 结构：一~五、七~九 是通用条款（三档共用），第六章「关于权限档位」按档位切换。
 // 唯一不同处就是第六章，所以拆成 agreementHead / agreementSection6(mode) / agreementTail
 // 三段拼接，避免同一份文案复制三遍、改一处漏两处。
-const agreementHead = `PE_SmartFixer 使用协议（v1.2）
+const agreementHead = `PE_SmartFixer 使用协议（v1.3）
 
 一、这是什么
   「深度修复」指的是由 AI 智能体（Reasonix）接管，直接在这台电脑上

@@ -397,11 +397,12 @@ func startACPSession(cfg acpLaunchConfig, onUpdate func(acpSessionUpdate)) (*acp
 }
 
 // Prompt 发一轮用户输入，阻塞直到这一轮结束；返回 stopReason。
-func (s *acpSession) Prompt(ctx context.Context, text string) (string, error) {
+// images 是随本轮一起发出去的图片内容块（v1.10 读图），可以为空。
+func (s *acpSession) Prompt(ctx context.Context, text string, images []acpImageBlock) (string, error) {
 	if strings.TrimSpace(s.session) == "" {
 		return "", fmt.Errorf("会话尚未建立")
 	}
-	return s.client.Prompt(ctx, s.session, text)
+	return s.client.Prompt(ctx, s.session, text, images)
 }
 
 // Cancel 请求取消当前一轮。
@@ -579,15 +580,24 @@ func startReasonixACP(rc reasonixConfig, mode, workdir string, images []string) 
 		return false, msg
 	}
 
+	// v1.10：先把图读成内容块。读不出来的（格式不认、太大、读不动）不进块，
+	// 但它们仍然会出现在提示词的路径清单里，模型至少知道"用户拍过这张图"。
+	// 注意顺序：必须在拼提示词之前算好，因为提示词里要按"发没发出去"换文案。
+	imgBlocks, imgUsed, imgSkipped := buildACPImageBlocks(images)
+	if notice := imageAttachNotice(imgUsed, imgSkipped); notice != "" {
+		acpDiag("%s", notice)
+	}
+
 	// v1.6：提示词在这里一次性拼好。图片、盘符、系统版本、病历都是"变量"，
 	// 拼装逻辑全在 prompt.go 里，可单测。这里只负责把数据凑齐。
-	prompt := buildDeepPrompt(
+	prompt := buildDeepPromptWithCrash(
 		userText,
-		imagePromptInfo(images),
+		imagePromptInfoAttached(images, len(imgBlocks) > 0),
 		mode,
 		targetDrive,
 		readWindowsVersion(targetDrive),
 		loadFixMemoryForPrompt(),
+		scanCrashesForPrompt(targetDrive),
 	)
 
 	// 同一时刻只允许一个 ACP 会话，避免两轮对话抢同一个工作目录
@@ -625,6 +635,14 @@ func startReasonixACP(rc reasonixConfig, mode, workdir string, images []string) 
 		},
 	}
 
+	// v1.11：申请单办公室。只读档不设 —— 那一档程序层拒绝一切写操作，
+	// 受理申请单等于骗 AI"能改"，最后只会多一次白跑。
+	if mode != ModeReadOnly {
+		setRegOffice(newRegOffice(targetDrive, true))
+	} else {
+		clearRegOffice()
+	}
+
 	// ① 先弹「进行中」小窗：它是非模态的，用户可以把窗口挪开继续用主界面。
 	// 它跑在自己的 goroutine 里，因为 ShowProgressWindow 内部是阻塞的消息循环。
 	go func() {
@@ -648,6 +666,17 @@ func startReasonixACP(rc reasonixConfig, mode, workdir string, images []string) 
 			case "message":
 				acpDiag("[回答] %s", truncRunes(u.Text, 400))
 				appendEditText(u.Text)
+				// v1.11：AI 的正式回答里可能夹着改注册表的申请单。
+				// 攒够一段就试着受理：解析 → 读旧值 → 备份 → 弹窗 → 写 → 读回。
+				// 受理结果必须回给 AI（作为工具结果），否则它以为还在等，
+				// 会自己再试一遍 reg add，然后撞上 deny 白跑一轮。
+				if office := currentRegOffice(); office != nil {
+					if fb, handled := office.feed(u.Text, false); handled {
+						appendEditText("\n\n[系统] " + oneLine(fb) + "\n\n")
+						acpDiag("[申请单] 回给 AI：%s", truncRunes(fb, 400))
+						injectToolResult(fb)
+					}
+				}
 			case "thought":
 				acpDiag("[思考] %s", truncRunes(u.Text, 400))
 				// 思考是流式分片吐出来的，逐片加前缀会把一句话切成一堆碎片，
@@ -657,6 +686,15 @@ func startReasonixACP(rc reasonixConfig, mode, workdir string, images []string) 
 				}
 				appendEditText(u.Text)
 			case "tool":
+				// v1.11：AI 开始动手了，说明它的话已经说完，这时候把攒着的
+				// 半段回复再扫一次（流式输出末尾常常没有独立的一段）。
+				if office := currentRegOffice(); office != nil {
+					if fb, handled := office.feed("", true); handled {
+						appendEditText("\n\n[系统] " + oneLine(fb) + "\n\n")
+						acpDiag("[申请单] 回给 AI：%s", truncRunes(fb, 400))
+						injectToolResult(fb)
+					}
+				}
 				if u.Text != "" {
 					acpDiag("[工具] %s", truncRunes(u.Text, 400))
 					appendEditText("\n[工具] " + u.Text + "\n")
@@ -707,12 +745,21 @@ func startReasonixACP(rc reasonixConfig, mode, workdir string, images []string) 
 			}
 		}()
 
-		reason, err := sess.Prompt(ctx, prompt)
+		reason, err := sess.Prompt(ctx, prompt, imgBlocks)
 		close(cancelWatch)
 		acpDiag("Prompt 返回 reason=%q err=%v ctxErr=%v", reason, err, ctx.Err())
 
 		timedOut := err != nil && ctx.Err() == context.DeadlineExceeded
 		run.markEnded(reason, err)
+
+		// v1.11：AI 最后一句话里如果还夹着没受理的申请单，收尾前补一次。
+		if office := currentRegOffice(); office != nil {
+			if fb, handled := office.feed("", true); handled {
+				appendEditText("\n\n[系统] " + oneLine(fb) + "\n\n")
+				acpDiag("[申请单] 收尾补受理：%s", truncRunes(fb, 400))
+			}
+			office.snapshotRegResults(&run.stats)
+		}
 
 		if err != nil {
 			appendEditText(fmt.Sprintf("\n\n[本轮异常结束] %v\n", err))
@@ -726,6 +773,7 @@ func startReasonixACP(rc reasonixConfig, mode, workdir string, images []string) 
 		}
 		acpSessionMu.Unlock()
 		sess.Close(5 * time.Second)
+		clearRegOffice()
 
 		// ② ③ 收尾窗：先关掉「进行中」，再按结果弹「结束」或「失败/超时」。
 		// 这两个是模态的，用户不点掉就一直留着——那是刻意的：
@@ -742,6 +790,35 @@ func startReasonixACP(rc reasonixConfig, mode, workdir string, images []string) 
 	}()
 
 	return true, "已以「" + modeDisplayName(mode) + "」模式启动 AI 助手（ACP 通道，授权走弹窗）"
+}
+
+// injectToolResult 把程序自己的执行结果当成一条工具返回喂回给 AI。
+//
+// 为什么这么做：申请单是 AI 写的，但真正执行的是程序。如果程序改完
+// 不告诉它，AI 会以为申请单没落地，自己再去敲 reg add，撞上 deny 白跑，
+// 最后在收尾窗里报一句"已阻塞"，用户看到的是"明明改了却说没改"。
+//
+// 这里走的是 ACP 的 session/prompt（作为新的一轮 user 消息），不是伪造
+// 工具调用——协议里用户侧只能发 prompt，伪装 tool_call 会污染它自己的记录。
+func injectToolResult(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	acpSessionMu.Lock()
+	sess := gACPSession
+	acpSessionMu.Unlock()
+	if sess == nil {
+		return
+	}
+	// 单独 goroutine：这条 prompt 要等 AI 把话说完才会返回，
+	// 在读循环里同步调用等于自己等自己，必死锁。
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if _, err := sess.Prompt(ctx, "[程序回执]\n"+text, nil); err != nil {
+			acpDiag("[申请单] 回执投递失败：%v", err)
+		}
+	}()
 }
 
 // deepRunState 是一轮深度修复的共享状态，带锁。
@@ -842,6 +919,24 @@ func loadFixMemoryForPrompt() FixMemory {
 		return FixMemory{}
 	}
 	return mem
+}
+
+// scanCrashesForPrompt 查目标盘的崩溃记录给提示词用。
+//
+// 和 loadFixMemoryForPrompt 一个态度：读不到就让这一段消失，绝不让
+// "查崩溃记录"这件事妨碍深度修复启动。区别在于——查过但没查到也要留下
+// 一句说明，否则模型会把"没提到"当成"程序没查"从而自己编。
+func scanCrashesForPrompt(targetDrive string) crashInfo {
+	d := strings.TrimSpace(targetDrive)
+	if d == "" {
+		return crashInfo{Reason: "没有识别出目标系统盘，转储目录无从查起"}
+	}
+	ci := scanCrashes(d, time.Now())
+	ci.Evtx = scanEvtxBugChecks(d)
+	if len(ci.Evtx) == 0 {
+		ci.EvtxMissing = evtxMissingSection(d)
+	}
+	return ci
 }
 
 // truncRunes 按字符（不是字节）截断，避免把中文/emoji 切成半个字。

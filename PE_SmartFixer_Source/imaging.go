@@ -274,6 +274,9 @@ func offerHistoricalImage() {
 		return
 	}
 	globalPickedImage = path
-	appendEditText("\n[截图路径: " + path + "]\n")
-	appendEditText("\n[系统提示] 已带入" + source + "的截图，直接点「开始诊断」即可复用。\n")
+	// v1.15：不再把这两行硬塞进输入框。
+	// 输入框是用户写故障描述的地方，凭空多出两行字会让人以为自己写过东西；
+	// 且旧写法 appendEditText 会先清提示语再整段写，看上去像"点了按钮出来一堆字"。
+	// 现在只在用户确实没输入时给一句提示，其它情况只在窗口标题旁的状态栏说。
+	appendStatusHint("\n[截图路径: " + path + "]\n")
 }

@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -70,12 +72,19 @@ type probeRequest struct {
 // 而 flash 在纯 Python 直连测试里出现 180 秒超时。旧的 qwen-vl-plus 已被阿里云下线。
 const DefaultModel = "qwen3.8-max"
 
+// callTimeout 是"开始诊断"发一次带图请求的等待上限（v1.13 起 60 秒放宽到 180 秒）。
+//
+// 实测：阿里云百炼 maas 端点平时 3 秒就回，但偶尔会排队一分多钟，尤其是带两张截图的时候。
+// 60 秒一刀切会把这种正常的慢请求掐死，用户看到的只是一句英文 "context deadline exceeded"，
+// 误以为是密钥坏了。宁可多等一会儿，也不要给用户一句看不懂的报错。
+const callTimeout = 180 * time.Second
+
 // ProbeModel 发一次最小请求，确认 base_url / api_key / model 三者能配合工作（v1.2 P0-3）。
 // 只花几个 token，但能在启动时就发现配置错误，而不是等用户截好图、点了"开始诊断"才报 404。
 // 超时给 15 秒，避免 PE 里网络慢时卡住整个启动流程。
 func ProbeModel() error {
 	if appConfig.APIKey == "" {
-		return fmt.Errorf("缺少 api_key")
+		return fmt.Errorf("缺少 api_key（点右下角「🔑 密钥」填一下）")
 	}
 	if appConfig.BaseURL == "" {
 		return fmt.Errorf("缺少 base_url")
@@ -139,6 +148,32 @@ func NormalizeChatURL(base string) string {
 
 // describeHTTPError 把网关返回的错误码翻译成用户能看懂的一句话。
 // 404/401/403 这几种最常遇到，且原始响应体常常是空的，只报数字等于没说。
+// explainCallError 把调用过程中的网络错误翻成用户看得懂的一句话（v1.13）。
+// 以前这里直接把 Go 的原始错误拼上去，用户只看到一长串英文，以为是密钥的问题。
+func explainCallError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "context deadline exceeded") {
+		return fmt.Sprintf("等了 %d 秒还没回话，多半是网太慢或者网络断了。不是密钥的问题：请检查网络后点「开始诊断」重试一次。",
+			int(callTimeout/time.Second))
+	}
+	low := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(low, "no such host"), strings.Contains(low, "server misbehaving"):
+		return "找不到服务器：地址解析不了，先看看网络通不通（能打开网页吗），再点「开始诊断」重试。"
+	case strings.Contains(low, "connection refused"):
+		return "服务器拒绝了连接：地址可能写错了，或者被防火墙/代理挡了。"
+	case strings.Contains(low, "certificate"), strings.Contains(low, "tls"):
+		return "证书校验没过：可能是中间有代理或系统时间不对（时间对不上会一直失败）。"
+	case strings.Contains(low, "timeout"), strings.Contains(low, "i/o timeout"):
+		return fmt.Sprintf("网络超时（等了 %d 秒），请检查网络后点「开始诊断」重试。", int(callTimeout/time.Second))
+	case strings.Contains(low, "network is unreachable"), strings.Contains(low, "no route"):
+		return "网络不通：这台机器没连上网，或者网卡还没配好（PE 里常见）。"
+	}
+	return "网络请求失败：" + err.Error()
+}
+
 func describeHTTPError(status int, body string) string {
 	var hint string
 	switch status {
@@ -147,7 +182,7 @@ func describeHTTPError(status int, body string) string {
 			"https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions ；" +
 			"若地址无误，则多半是 model 名字写错，请一并在控制台核对模型名。"
 	case http.StatusUnauthorized:
-		hint = "密钥无效（401）。请在阿里云百炼控制台重新创建 API-KEY，并确保已填进 config.json 的 api_key。"
+		hint = "密钥无效（401）。请在阿里云百炼控制台重新创建 API-KEY，然后点主界面右下角「🔑 密钥」重新填一次。"
 	case http.StatusForbidden:
 		hint = "无权限或额度不足（403）。请在控制台确认该 API-KEY 有访问该模型的权限、免费额度未用尽或已开通付费。"
 	case http.StatusTooManyRequests:
@@ -185,6 +220,12 @@ func CallQwenVLAPI(userText string, imagePaths []string) (string, error) {
 
 	// 【内存级多路复合负向强约束】不改 config.json，运行时动态追加历史禁区
 	systemPrompt = buildSystemPrompt(systemPrompt, globalFailedAction)
+
+	// v1.17：把系统盘崩溃转储里读到的现场一并带上。只读，读不到就写一句原因，
+	// 绝不因为这一步中断诊断——开始诊断历来是「图 + 字」就能回答的轻链路。
+	if hint := crashHintForDiagnose(targetDrive, time.Now()); hint != "" {
+		systemPrompt = systemPrompt + "\n\n" + hint
+	}
 
 	var content []ContentPart
 	if userText != "" {
@@ -239,10 +280,10 @@ func CallQwenVLAPI(userText string, imagePaths []string) (string, error) {
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+appConfig.APIKey)
 
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Timeout: callTimeout}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return "", fmt.Errorf("HTTP 请求失败: %w", err)
+		return "", errors.New(explainCallError(err))
 	}
 	defer resp.Body.Close()
 

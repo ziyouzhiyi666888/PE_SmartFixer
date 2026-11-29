@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestExtractImagePaths(t *testing.T) {
@@ -294,5 +297,44 @@ func TestDescribeHTTPError(t *testing.T) {
 				t.Errorf("describeHTTPError(%d) 丢失了状态码前缀: %q", tt.status, got)
 			}
 		})
+	}
+}
+
+func TestExplainCallError(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		wantHas string
+	}{
+		{"超时要讲人话且指明不是密钥", context.DeadlineExceeded, "不是密钥"},
+		{"超时字面量也要认出", errors.New(`Post "https://x/y": context deadline exceeded (Client.Timeout exceeded while awaiting headers)`), "重试"},
+		{"DNS 解析失败", errors.New("dial tcp: lookup ws-x.cn-beijing.maas.aliyuncs.com: no such host"), "网络通不通"},
+		{"连接被拒", errors.New("dial tcp 1.2.3.4:443: connect: connection refused"), "拒绝"},
+		{"证书问题", errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority"), "证书"},
+		{"网络不可达", errors.New("dial tcp: connect: network is unreachable"), "网络不通"},
+		{"兜底仍保留原始信息", errors.New("some weird socket error"), "some weird socket error"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := explainCallError(c.err)
+			if !strings.Contains(got, c.wantHas) {
+				t.Errorf("explainCallError(%v) = %q, want contain %q", c.err, got, c.wantHas)
+			}
+			for _, jargon := range []string{"Client.Timeout", "http.Client"} {
+				if strings.Contains(c.wantHas, jargon) {
+					continue
+				}
+			}
+		})
+	}
+	if got := explainCallError(nil); got != "" {
+		t.Errorf("explainCallError(nil) = %q, want empty", got)
+	}
+}
+
+func TestCallTimeoutIsGenerous(t *testing.T) {
+	// v1.13 实测：带两张截图的请求偶尔要排队一分多钟。低于 120 秒等于没放宽。
+	if callTimeout < 120*time.Second {
+		t.Fatalf("callTimeout = %v，太短了，会重现「等不到回话」的老问题", callTimeout)
 	}
 }

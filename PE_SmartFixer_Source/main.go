@@ -116,6 +116,7 @@ const (
 	// 档位改在合并弹窗内选，底栏只留 4 个入口。ID 不复用，避免旧状态串味。
 	IDC_BTN_DEEP   = 106 // 🔧 深度修复（v1.4 主入口）
 	IDC_BTN_EXPORT = 107 // 📄 导出诊断报告（v1.4，state 3 才显示）
+	IDC_BTN_KEY    = 108 // 🔑 密钥（v1.12，任何档位都能点）
 )
 
 type OPENFILENAME struct {
@@ -162,6 +163,7 @@ var hWndMain, hEdit, hBtnImg, hBtnStart uintptr
 var gMainHwnd uintptr    // 主窗口句柄，供后台 goroutine PostMessage 用
 var hBtnDeep uintptr     // v1.4「🔧 深度修复」主入口
 var hBtnExport uintptr   // v1.4「📄 导出诊断报告」，state 3 才显示
+var hBtnKey uintptr      // v1.12「🔑 密钥」，改 config.json 的 api_key
 var gFuseLevel fuseLevel // v1.4 当前锁定级别，按钮状态与导出报告共用
 
 // v1.9：v1.2 的三档按钮（👁 只读体检 / ✋ 受限操作 / ⚡ 完全授权）已不再是独立入口——
@@ -195,6 +197,10 @@ const (
 // 少用「，」：编辑框每遇一个半角逗号就换行，长句会被拆成好几行（v27 实测）。
 // 这里只用分号与顿号分段。
 var editHintText = "请输入故障现象描述：例如蓝屏代码；也可以点下面的按钮选截图。"
+
+// editHintWriteInProgress 告诉 EN_CHANGE：这次内容变化是程序自己写提示语造成的，
+// 不要去补提示语（否则会把刚清空、正要写状态消息的输入框又填回提示语）。
+var editHintWriteInProgress bool
 
 // 编辑框通知码
 const (
@@ -236,6 +242,12 @@ func wndProc(hWnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 					}
 				}
 			case EN_CHANGE:
+				// v1.14：程序自己写提示语触发的那一次 EN_CHANGE 直接跳过，
+				// 否则「清空 → 补提示语 → 状态消息被吞」的老毛病会一直复发。
+				if editHintWriteInProgress {
+					editHintWriteInProgress = false
+					return 0
+				}
 				// 只有空的时候才补提示语；非空（哪怕只有空白）都算用户正在输入，
 				// 绝不能覆盖——否则程序刚写进去的描述/状态消息会被抹掉（v25 实测）。
 				buf := make([]uint16, 256)
@@ -270,6 +282,13 @@ func wndProc(hWnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 		// 这一路不联网、不写系统盘、不依赖熔断状态，所以放在所有档位判断之前
 		if low == IDC_BTN_EXPORT {
 			exportReport(currentEditText())
+			return 0
+		}
+
+		// ===== v1.12：🔑 密钥 =====
+		// 不联网、不写系统盘、不看熔断，所以和导出一样放在最前面。
+		if low == IDC_BTN_KEY {
+			openAPIKeyDialog()
 			return 0
 		}
 
@@ -332,7 +351,8 @@ func wndProc(hWnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 			// 输入框此时可能还只是灰色提示语，先清掉，否则后面 appendEditText
 			// 追加状态消息会直接接在提示语后面（v24 实测排版错乱）。
 			clearEditHint()
-			statusMsg := "\n\n[系统提示] 正在上传截图并请求 AI 专家诊断中，请稍候..."
+			// v1.15：状态消息单独占一行，不跟用户的描述黏在一起。
+			statusMsg := "\n[系统提示] 正在查看崩溃记录、上传截图并请求 AI 专家诊断中，请稍候...\n"
 
 			// ===== 第一步：先读取用户输入（必须在插入状态消息之前） =====
 			buf := make([]uint16, 4096)
@@ -360,6 +380,8 @@ func wndProc(hWnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 			textLen, _, _ := user32.NewProc("GetWindowTextLengthW").Call(hEdit)
 			procSendMessage.Call(hEdit, EM_SETSEL, textLen, textLen)
 			procSendMessage.Call(hEdit, EM_REPLACESEL, 0, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(statusMsg))))
+			// v1.14：把焦点交还输入框。失焦才恢复提示语，所以状态消息不会被 EN_KILLFOCUS 顶掉。
+			procSetFocus.Call(hEdit)
 
 			// 把图片来源告诉用户：用历史图时要说清楚，别让用户以为程序在乱用别人的截图
 			if plan.Source == imageSourceSystem || plan.Source == imageSourcePortable {
@@ -367,6 +389,8 @@ func wndProc(hWnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 			}
 
 			if userText == "" && len(imagePaths) == 0 {
+				// v1.14：以前这里只有一个弹窗，输入框里看不出发生了什么。
+				appendEditText("\n\n[系统提示] 没收到描述也没收到截图。可以直接点「📷 选择截图」选一张，或在输入框里写一句现象。\n")
 				globalAIResult.Store(&AIDiagnoseResult{Reply: "", Err: fmt.Errorf("没有输入任何内容")})
 				procPostMessage.Call(hWnd, WM_AI_DONE, 0, 0)
 				return 0
@@ -391,7 +415,11 @@ func wndProc(hWnd uintptr, msg uint32, wParam uintptr, lParam uintptr) uintptr {
 		// ★★★ UI 线程直接从全局变量读取，不依赖 lParam ★★★
 		if res := globalAIResult.Load(); res != nil {
 			if res.Err != nil {
-				MessageBox("AI 请求失败", fmt.Sprintf("调用 Qwen 出错: %v", res.Err), 0x10)
+				// v1.16：失败原因必须留在输入框里，不能只弹一个小窗就没了。
+				// 以前弹窗一关，输入框还停着「正在请求」，用户只能看到"没反应"。
+				failMsg := "\n[请求失败] " + res.Err.Error() + "\n"
+				appendEditText(failMsg)
+				MessageBox("AI 请求失败", "调用 Qwen 出错：\n"+res.Err.Error()+"\n\n失败原因已写进输入框。改好后点「开始诊断」可以再试一次。", 0x10)
 			} else {
 				finishMsg := "\n[诊断完成] 请查看弹窗结果。"
 				textLen2, _, _ := procGetWindowText.Call(hEdit, 0, 0)
@@ -700,6 +728,12 @@ func createControls(hWnd uintptr) {
 	)
 	// 设置输入框提示文字（EN_SETFOCUS 时消失，EN_KILLFOCUS 时恢复）
 	procSetWindowText.Call(hEdit, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(editHintText))))
+	// v1.14：用户报「点了开始诊断什么反应都没有」。真因是 SetWindowText 会触发
+	// EN_CHANGE，而 EN_CHANGE 的处理是「空了就补提示语」——提示语刚被写进去，
+	// 于是按钮一按下、clearEditHint 一清空，立刻又被提示语填回来，
+	// 后面的状态消息就被当成「有内容」的输入框吞掉了，界面看起来一动没动。
+	// 记住「这次是否是我们自己写进去的」，让那一次 EN_CHANGE 直接跳过。
+	editHintWriteInProgress = true
 
 	// v1.9：底栏单行排布，坐标全部由常量算出，不再手写魔数。
 	// 三个主按钮 + 一个条件按钮（导出只在全锁时显示，横向占用它的位置，不影响其它按钮）。
@@ -757,9 +791,23 @@ func createControls(hWnd uintptr) {
 		0, 0,
 	)
 
+	// ===== v1.12：🔑 密钥 =====
+	// 放底栏最右：导出报告占 430~600，这个占 640~750，两者不打架。
+	// 不受熔断锁定——密钥填错本来就连不上，锁着只会让人没法自救。
+	hBtnKey, _, _ = procCreateWindowEx.Call(
+		0,
+		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("BUTTON"))),
+		uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr("🔑 密钥"))),
+		WS_CHILD|WS_VISIBLE|WS_BORDER|BS_PUSHBUTTON,
+		640, btnRowY, 110, btnH,
+		hWnd,
+		uintptr(IDC_BTN_KEY),
+		0, 0,
+	)
+
 	// v1.9：统一套用 UI 字体（否则 emoji 会变豆腐块）
 	gUiFont = uiFont()
-	for _, h := range []uintptr{hEdit, hBtnImg, hBtnStart, hBtnDeep, hBtnExport} {
+	for _, h := range []uintptr{hEdit, hBtnImg, hBtnStart, hBtnDeep, hBtnExport, hBtnKey} {
 		setControlFont(h, gUiFont)
 	}
 
@@ -837,6 +885,25 @@ func editIsHint() bool {
 }
 
 // clearEditHint 若输入框仍是提示文字则清空它。
+// appendStatusHint 把一句提示写进输入框末尾，但绝不覆盖用户已经写的内容。
+//
+// v1.15：以前「历史截图已带入」这类系统提示是直接 appendEditText 塞进输入框的，
+// 结果输入框里凭空多出两行，用户以为自己写过东西、又点不动开始诊断。
+// 现在只在用户完全没输入（只有提示语或空白）时才追加，否则什么都不做——
+// 真正该说给用户听的话由调用方走状态栏。
+func appendStatusHint(s string) {
+	// 确保前后都是整行：用户文字紧贴着接下一句会读成"同一段"，
+	// 实测出现过「蓝屏0x0000007B进不去系统[系统提示]…」黏成一坨。
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return
+	}
+	if cur := readUserEditText(); strings.TrimSpace(cur) != "" {
+		s = "\n" + s
+	}
+	appendEditText(s + "\n")
+}
+
 func clearEditHint() {
 	if editIsHint() {
 		procSetWindowText.Call(hEdit, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(""))))
@@ -1028,14 +1095,24 @@ func startupMemoryHook() bool {
 		return false
 	}
 	path := fixMemoryPath()
+	// v1.15：无论有没有病历，都要把按钮摆到正确状态。
+	// 之前这三条 return 路径一次都不碰按钮，全靠 createControls 里的默认值，
+	// 一旦默认值是灰的，「开始诊断」就永远点不动（用户只看到"点了没反应"）。
+	setFuseButtons := func(level fuseLevel) {
+		gFuseLevel = level
+		applyFuseLevel(level)
+	}
+
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false // 无历史记录 → 纯净初诊
+		setFuseButtons(fuseOpen) // 无历史记录 → 纯净初诊
+		return false
 	}
 
 	mem, merr := parseFixMemory(data)
 	if merr != nil {
 		_ = os.Remove(path) // 记录损坏 → 销毁重来
+		setFuseButtons(fuseOpen)
 		return false
 	}
 
@@ -1105,6 +1182,13 @@ func startupMemoryHook() bool {
 // 三档权限按钮（只读/受限/完全）在 v1.3 已经合并成一个「深度修复」入口，
 // 但代码里还留着三个老句柄，这里一并按状态处理，避免出现"点了没反应"的僵尸按钮。
 func applyFuseLevel(level fuseLevel) {
+	// v1.15：fuseClean（无病历/记录过期）和 fuseOpen 是同一回事——都能正常用。
+	// 以前只有 fuseOpen 走这支，fuseClean 直接不进来，于是 gFuseLevel 保持零值；
+	// 而零值恰好是 fuseOpen，看着没事，但启动时若根本没调用这里，按钮就停在
+	// createControls 的默认灰态上，用户点了「开始诊断」毫无反应。
+	if level == fuseClean {
+		level = fuseOpen
+	}
 	enable := func(h uintptr, on bool) {
 		if h == 0 {
 			return
@@ -1166,18 +1250,25 @@ func main() {
 	disableWow64Redirection() // 必须在 ScanSystemDrive 之前
 	_ = exec.Command("cmd.exe", "/c", "reg", "unload", "HKLM\\SysTemp").Run()
 
-	data, err := os.ReadFile("config.json")
+	// v1.14：配置按「程序自己所在目录」找，不看当前工作目录。
+	// PE 里从快捷方式、U 盘、资源管理器拖进来启动时工作目录常常是 X:\ 或别处，
+	// 老写法 os.ReadFile("config.json") 会直接报「无法读取」，用户只觉得点了没反应。
+	configPath := resolveAgainstExeDir(configFilePath)
+	data, err := os.ReadFile(configPath)
 	if err != nil {
-		MessageBox("配置错误", "无法读取 config.json，请检查文件是否存在", 0x10)
+		MessageBox("配置错误",
+			fmt.Sprintf("找不到配置文件：\n%s\n\n程序放在哪，config.json 就要放在同一个文件夹里。", configPath), 0x10)
 		return
 	}
 	if err := json.Unmarshal(data, &appConfig); err != nil {
 		MessageBox("配置错误", fmt.Sprintf("解析 config.json 失败: %v", err), 0x10)
 		return
 	}
-	if appConfig.APIKey == "" {
-		MessageBox("配置错误", "config.json 中缺少 api_key", 0x10)
-		return
+	// v1.12：缺密钥不再直接退出。窗口照常打开，用户可以点右下角「🔑 密钥」填进去，
+	// 保存后立刻生效——PE 里手边没有记事本的时候，退出等于把人堵在门外。
+	if strings.TrimSpace(appConfig.APIKey) == "" {
+		MessageBox("还差一步",
+			"config.json 里还没有 api_key。程序会照常打开，\n请点右下角「🔑 密钥」填进去，保存后立刻生效。", 0x40)
 	}
 	if appConfig.BaseURL == "" {
 		MessageBox("配置错误", "config.json 中缺少 base_url", 0x10)
@@ -1192,7 +1283,7 @@ func main() {
 	if err := ProbeModel(); err != nil {
 		MessageBox("模型自检未通过",
 			fmt.Sprintf("当前配置：\n  model    = %s\n  base_url = %s\n\n失败原因：\n%v\n"+
-				"这不影响程序继续运行，但请先修正 config.json；若只是网络未就绪，等网络恢复后直接点「开始诊断」重试即可。",
+				"这不影响程序继续运行。密钥或地址不对，点右下角「🔑 密钥」重填；\n只是网络还没就绪的话，等网络恢复直接点「开始诊断」重试即可。",
 				appConfig.Model, appConfig.BaseURL, err), 0x30)
 	}
 

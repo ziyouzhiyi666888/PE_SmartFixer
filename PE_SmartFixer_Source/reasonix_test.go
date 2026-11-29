@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -134,6 +135,25 @@ func TestLoadReasonixConfigTrimsSpace(t *testing.T) {
 	}
 	if rc.Mode != ModeGuarded {
 		t.Errorf("mode 未裁剪空格: %q", rc.Mode)
+	}
+}
+
+// TestLoadReasonixConfigRelativePaths 相对路径应基于 exe 所在目录转成绝对路径
+func TestLoadReasonixConfigRelativePaths(t *testing.T) {
+	old := appConfig
+	defer func() { appConfig = old }()
+
+	appConfig = Config{Reasonix: &reasonixConfig{
+		Exe:    `reasonix\reasonix.exe`,
+		Config: `reasonix\config.toml`,
+	}}
+	rc := loadReasonixConfig()
+
+	if !filepath.IsAbs(rc.Exe) || !strings.HasSuffix(rc.Exe, filepath.Join("reasonix", "reasonix.exe")) {
+		t.Errorf("相对 exe 路径未正确展开: %q", rc.Exe)
+	}
+	if !filepath.IsAbs(rc.Config) || !strings.HasSuffix(rc.Config, filepath.Join("reasonix", "config.toml")) {
+		t.Errorf("相对 config 路径未正确展开: %q", rc.Config)
 	}
 }
 

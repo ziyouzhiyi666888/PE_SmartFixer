@@ -535,7 +535,7 @@ func acpFrameIDInt(raw *json.RawMessage) (int64, bool) {
 func acpClientInfo() map[string]any {
 	// 版本号只是给对方日志看的，不参与任何协议判定；
 	// 主程序里没有统一的版本常量，这里写死一个语义化标签即可。
-	return map[string]any{"name": "PE_SmartFixer", "version": "1.2"}
+	return map[string]any{"name": "PE_SmartFixer", "version": "1.3"}
 }
 
 // clientCapabilities 声明「我什么能力都没有」。
@@ -661,10 +661,26 @@ func acpDiag(format string, args ...any) {
 
 // Prompt 发一轮用户输入，阻塞直到这一轮结束（stopReason）。
 // 若本轮期间有审批请求，会在读循环里同步回调 onPermission。
-func (c *acpClient) Prompt(ctx context.Context, sessionID, text string) (string, error) {
+//
+// v1.10：新增 images 参数。每张图按 ACP 正式协议发成 image 内容块
+// （type/mimeType/data），对端会存进会话附件目录——这是让深度修复
+// 真的"看见"蓝屏截图的唯一通路，光给路径它读不到（文件在其范围外）。
+func (c *acpClient) Prompt(ctx context.Context, sessionID, text string, images []acpImageBlock) (string, error) {
+	blocks := make([]map[string]any, 0, len(images)+1)
+	blocks = append(blocks, map[string]any{"type": "text", "text": text})
+	for _, img := range images {
+		if strings.TrimSpace(img.Data) == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{
+			"type":     "image",
+			"mimeType": img.MimeType,
+			"data":     img.Data,
+		})
+	}
 	raw, err := c.Request(ctx, "session/prompt", map[string]any{
 		"sessionId": sessionID,
-		"prompt":    []map[string]any{{"type": "text", "text": text}},
+		"prompt":    blocks,
 	})
 	if err != nil {
 		return "", err

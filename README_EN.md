@@ -1,6 +1,6 @@
 # 🚀 PE-SmartFixer: AI System Repair Tool for WinPE
 
-`Version: v1.2` │ `Target: WinPE` │ `Core: Go (no third-party deps)` │ `Brain: Qwen` │ `License: GPL-3.0`
+`Version: v1.3` │ `Target: WinPE` │ `Core: Go (no third-party deps)` │ `Brain: Qwen` │ `License: GPL-3.0`
 
 Drop in a BSOD screenshot, let the AI read it and tell you what's wrong; if the usual routes don't fix it, let it do the repair itself.
 
@@ -25,6 +25,9 @@ This tool completely replaces the fragmented WinPE workflow of manually looking 
 - 🔐 **Three permission tiers, your choice** (new in v1.2): 👁 read-only, ✋ ask-before-each-change, ⚡ hands-off. You decide.
 - 🚫 **19 classes of high-risk commands never run** (new in v1.2): `diskpart`, `format`, `bcdboot`, `shutdown` and others are hard-blocked in every tier.
 - 📄 **Export a report when repair fails** (new in v1.2): when everything is exhausted, export a `.txt` with the full diagnosis trail, attempted actions and where it got stuck.
+- 🩺 **BSOD dump & event log cross-analysis** (new in v1.3): parses `Minidump` / `MEMORY.DMP` (`MDMP` & `PAGEDU64`) plus `System.evtx` BugCheck events, and correlates multiple dumps to spot repeated stop codes, memory errors, and high-frequency crashes.
+- 🖼️ **Vision & safe registry apply in Deep Repair** (new in v1.3): sends screenshots directly to the deep-repair agent, and routes registry changes through a structured request workflow with backup, confirmation, write, and read-back verification.
+- 🔑 **In-app API key setup & WinPE portability** (new in v1.3): configure your API key via the `🔑 Key` dialog without editing JSON, and run from any USB or WinPE folder with automatic relative-path resolution.
 
 ---
 
@@ -73,7 +76,7 @@ After pressing `🔧 Deep Repair`, the agreement dialog lets you pick one:
 ### Lite (~10 MB)
 
 ```
-PE_SmartFixer_v1.2_lite.zip
+PE_SmartFixer_v1.3_lite.zip
 ├── PE_SmartFixer.exe    # main binary
 ├── config.json          # put your API key here
 └── README.txt           # short instructions
@@ -84,7 +87,7 @@ Classic diagnosis only. Same usage and size as v1.1.
 ### Full (~400 MB)
 
 ```
-PE_SmartFixer_v1.2_full.zip
+PE_SmartFixer_v1.3_full.zip
 ├── PE_SmartFixer.exe
 ├── config.json
 ├── reasonix\            # the AI agent itself (~191 MB)
@@ -186,7 +189,7 @@ No. Both diagnosis and repair require network access.
 It launches and diagnoses, but registry surgery must happen in the PE. In a live system the target hive is locked, and you will see a "failed to mount registry: required privilege not held" message — expected behaviour, not a bug.
 
 **Q10: Is there a 32-bit build?**
-**v1.2 is 64-bit only.** The agent behind Deep Repair is a 64-bit program. A 32-bit build (classic diagnosis only) will be released separately.
+**v1.3 is 64-bit only.** The agent behind Deep Repair is a 64-bit program. A 32-bit build (classic diagnosis only) will be released separately.
 
 ---
 
@@ -215,6 +218,25 @@ If you do not accept these terms, do not use the tool.
 ---
 
 ## 📝 Changelog
+
+### v1.3 — BSOD Dump & Event Log Analysis + Full WinPE Portability
+
+> Builds on v1.2's deep-repair agent with BSOD dump / event log parsing, multimodal vision in deep repair, a safe registry-apply workflow, in-app API key setup, and relative-path portability for WinPE.
+
+#### 🆕 New: BSOD Dump & Event Log Cross-Analysis
+- **Dump Parsing**: Scans `Minidump\*.dmp` and `MEMORY.DMP` on the target Windows drive, supporting both `MDMP` minidumps and `PAGEDU64` kernel/full dumps to extract stop codes, parameters, faulting modules, and crash timestamps
+- **System.evtx BugCheck Reader**: Extracts BugCheck (EventID 1001) records from offline `System.evtx` for cross-verification against dump files
+- **Multi-Dump Correlation**: Detects repeated stop codes, memory-related crash patterns, and high-frequency crashes within 24 hours, feeding hardware/root-cause hints to the AI
+
+#### 🆕 New: Vision in Deep Repair & Safe Registry Apply
+- **Multimodal Vision**: Attaches user-selected BSOD screenshots directly to deep-repair messages so the agent can see them regardless of `--workspace-only` restrictions
+- **Registry Apply Workflow**: Allows the deep-repair agent to submit structured registry change requests; the host app mounts the offline hive, backs up the old value, asks the user for confirmation, writes, reads back to verify, and logs to `pe_fix_memory.json`
+
+#### ✨ Enhancements & Fixes
+- **In-App API Key Setup**: Added `🔑 Key` button to configure and validate the API key without editing `config.json` manually; startup model probe failures no longer block the main window
+- **Full WinPE Portability**: `config.json` and `reasonix/config.toml` resolve relative paths against the executable directory so the package runs from any USB or WinPE folder
+
+---
 
 ### v1.2 — From executing orders to making judgement calls
 

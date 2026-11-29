@@ -27,6 +27,7 @@ var (
 	procGetClassNameW  = user32.NewProc("GetClassNameW")
 	procGetWindowTextW = user32.NewProc("GetWindowTextW")
 	procSendDlgItem    = user32.NewProc("SendMessageW")
+	procSetFocus       = user32.NewProc("SetFocus")
 	kernel32Dialog     = syscall.NewLazyDLL("kernel32.dll")
 	procGetModule      = kernel32Dialog.NewProc("GetModuleHandleW")
 )
